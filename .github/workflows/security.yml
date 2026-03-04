@@ -1,0 +1,136 @@
+# .github/workflows/security.yml
+name: Security Scans
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+permissions:
+  security-events: write
+  contents: read
+  id-token: write    # Required for Workload Identity (GCP auth)
+
+env:
+  REPORT_BUCKET: wanaware-security-reports
+
+jobs:
+
+  # ── CodeQL SAST ─────────────────────────────────────────────────────────────
+  codeql:
+    name: CodeQL Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Run CodeQL
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:javascript-typescript
+          output: reports/codeql-results.sarif
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Upload CodeQL report to GCS
+        uses: google-github-actions/upload-cloud-storage@v2
+        with:
+          path: reports/codeql-results.sarif
+          destination: ${{ env.REPORT_BUCKET }}/${{ github.sha }}/
+
+  # ── Dependency Review (PRs only) ────────────────────────────────────────────
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: always
+
+  # ── Trivy Container Scan ────────────────────────────────────────────────────
+  trivy:
+    name: Trivy Container Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build backend container
+        run: |
+          docker build -t wanaware-backend:${{ github.sha }} \
+            -f Dockerfile.backend .
+
+      - name: Run Trivy on backend
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: wanaware-backend:${{ github.sha }}
+          format: sarif
+          output: reports/trivy-results.sarif
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+      - name: Upload Trivy results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()    # Upload even if the scan found issues
+        with:
+          sarif_file: reports/trivy-results.sarif
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Upload Trivy report to GCS
+        uses: google-github-actions/upload-cloud-storage@v2
+        if: always()
+        with:
+          path: reports/trivy-results.sarif
+          destination: ${{ env.REPORT_BUCKET }}/${{ github.sha }}/
+
+  # ── Notification ────────────────────────────────────────────────────────────
+  notify:
+    name: Notify
+    needs: [codeql, trivy]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Send email notification
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.sendgrid.net
+          server_port: 587
+          username: apikey
+          password: ${{ secrets.SENDGRID_API_KEY }}
+          to: security@wanaware.com
+          from: ci@wanaware.com
+          subject: |
+            ${{ needs.codeql.result == 'success' && needs.trivy.result == 'success' && '✅' || '⛔' }} Security Scan — ${{ github.ref_name }} (${{ github.sha }})
+          body: |
+            Security scan completed.
+
+            Branch : ${{ github.ref_name }}
+            Commit : ${{ github.sha }}
+            CodeQL : ${{ needs.codeql.result }}
+            Trivy  : ${{ needs.trivy.result }}
+
+            GitHub Security tab:
+            https://github.com/${{ github.repository }}/security/code-scanning
+
+            Full reports in GCS:
+            https://storage.googleapis.com/${{ env.REPORT_BUCKET }}/${{ github.sha }}/

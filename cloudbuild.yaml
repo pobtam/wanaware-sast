@@ -1,0 +1,281 @@
+# cloudbuild.yaml
+# ─────────────────────────────────────────────────────────────────────────────
+# WanAware CI Pipeline — includes all four SAST security checks.
+# Triggered automatically on push to main and develop branches.
+# ─────────────────────────────────────────────────────────────────────────────
+
+substitutions:
+  _PROJECT_ID:      ${PROJECT_ID}
+  _REPORT_BUCKET:   wanaware-security-reports
+  _NOTIFY_TOPIC:    build-notifications
+  _NOTIFY_EMAIL:    security@wanaware.com
+  _GKE_CLUSTER:     wanaware-cluster
+  _GKE_ZONE:        us-central1-a
+  _SEVERITY_GATE:   HIGH,CRITICAL    # Findings below this level are logged but do not block
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+
+steps:
+
+  # ── 0. Create report directory ─────────────────────────────────────────────
+  - name: 'bash'
+    id:   'init'
+    args: ['mkdir', '-p', '/workspace/reports']
+
+  # ── 1. Install dependencies ────────────────────────────────────────────────
+  - name: 'node:20-slim'
+    id:   'install-deps-backend'
+    dir:  'backend'
+    entrypoint: npm
+    args: ['ci']
+    waitFor: ['init']
+
+  - name: 'node:20-slim'
+    id:   'install-deps-frontend'
+    dir:  'frontend'
+    entrypoint: npm
+    args: ['ci']
+    waitFor: ['init']
+
+  # ── 2. Existing quality checks (unchanged) ─────────────────────────────────
+  - name: 'node:20-slim'
+    id:   'lint-backend'
+    dir:  'backend'
+    entrypoint: npm
+    args: ['run', 'lint']
+    waitFor: ['install-deps-backend']
+
+  - name: 'node:20-slim'
+    id:   'lint-frontend'
+    dir:  'frontend'
+    entrypoint: npm
+    args: ['run', 'lint']
+    waitFor: ['install-deps-frontend']
+
+  - name: 'node:20-slim'
+    id:   'type-check'
+    dir:  'frontend'
+    entrypoint: npm
+    args: ['run', 'type-check']
+    waitFor: ['install-deps-frontend']
+
+  - name: 'node:20-slim'
+    id:   'unit-tests-backend'
+    dir:  'backend'
+    entrypoint: npm
+    args: ['test']
+    waitFor: ['lint-backend']
+
+  - name: 'node:20-slim'
+    id:   'unit-tests-frontend'
+    dir:  'frontend'
+    entrypoint: npm
+    args: ['test', '--', '--watchAll=false']
+    waitFor: ['type-check', 'lint-frontend']
+
+  # ── CHECK 2: Semgrep code scan ─────────────────────────────────────────────
+  - name: 'returntocorp/semgrep'
+    id:   'semgrep-scan'
+    entrypoint: semgrep
+    args:
+      - --config=p/javascript
+      - --config=p/react
+      - --config=p/nodejs
+      - --config=p/owasp-top-ten
+      - --severity=ERROR
+      - --sarif-output=/workspace/reports/semgrep-report.sarif
+      - --error
+      - /workspace
+    waitFor: ['unit-tests-backend', 'unit-tests-frontend']
+
+  # ── CHECK 3a: npm audit ────────────────────────────────────────────────────
+  - name: 'node:20-slim'
+    id:   'npm-audit-backend'
+    dir:  'backend'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+          npm audit --json > /workspace/reports/npm-audit-backend.json
+          npm audit --audit-level=high
+    waitFor: ['install-deps-backend']
+
+  - name: 'node:20-slim'
+    id:   'npm-audit-frontend'
+    dir:  'frontend'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+          npm audit --json > /workspace/reports/npm-audit-frontend.json
+          npm audit --audit-level=high
+    waitFor: ['install-deps-frontend']
+
+  # ── CHECK 3b: Snyk ────────────────────────────────────────────────────────
+  - name: 'snyk/snyk:node'
+    id:   'snyk-backend'
+    dir:  'backend'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+          snyk auth $$SNYK_TOKEN
+          snyk test --json > /workspace/reports/snyk-backend.json
+          snyk test --severity-threshold=high
+    secretEnv: ['SNYK_TOKEN']
+    waitFor: ['install-deps-backend']
+
+  - name: 'snyk/snyk:node'
+    id:   'snyk-frontend'
+    dir:  'frontend'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+          snyk auth $$SNYK_TOKEN
+          snyk test --json > /workspace/reports/snyk-frontend.json
+          snyk test --severity-threshold=high
+    secretEnv: ['SNYK_TOKEN']
+    waitFor: ['install-deps-frontend']
+
+  # ── Build containers (only if code + dependency scans passed) ─────────────
+  - name: 'gcr.io/cloud-builders/docker'
+    id:   'build-backend'
+    args:
+      - build
+      - --tag=gcr.io/$_PROJECT_ID/wanaware-backend:$COMMIT_SHA
+      - --tag=gcr.io/$_PROJECT_ID/wanaware-backend:latest
+      - --file=Dockerfile.backend
+      - --cache-from=gcr.io/$_PROJECT_ID/wanaware-backend:latest
+      - .
+    waitFor:
+      - semgrep-scan
+      - npm-audit-backend
+      - npm-audit-frontend
+      - snyk-backend
+      - snyk-frontend
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id:   'build-frontend'
+    args:
+      - build
+      - --tag=gcr.io/$_PROJECT_ID/wanaware-frontend:$COMMIT_SHA
+      - --tag=gcr.io/$_PROJECT_ID/wanaware-frontend:latest
+      - --file=Dockerfile.frontend
+      - --cache-from=gcr.io/$_PROJECT_ID/wanaware-frontend:latest
+      - .
+    waitFor:
+      - semgrep-scan
+      - npm-audit-backend
+      - npm-audit-frontend
+      - snyk-backend
+      - snyk-frontend
+
+  # ── CHECK 4: Trivy container scans ────────────────────────────────────────
+  - name: 'aquasec/trivy'
+    id:   'trivy-backend'
+    args:
+      - image
+      - --format=json
+      - --output=/workspace/reports/trivy-backend.json
+      - --severity=$_SEVERITY_GATE
+      - --exit-code=1
+      - --cache-dir=/workspace/.trivy-cache
+      - gcr.io/$_PROJECT_ID/wanaware-backend:$COMMIT_SHA
+    waitFor: ['build-backend']
+
+  - name: 'aquasec/trivy'
+    id:   'trivy-frontend'
+    args:
+      - image
+      - --format=json
+      - --output=/workspace/reports/trivy-frontend.json
+      - --severity=$_SEVERITY_GATE
+      - --exit-code=1
+      - --cache-dir=/workspace/.trivy-cache
+      - gcr.io/$_PROJECT_ID/wanaware-frontend:$COMMIT_SHA
+    waitFor: ['build-frontend']
+
+  # ── Upload all reports to GCS ──────────────────────────────────────────────
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id:   'upload-reports'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+          DATE=$(date +%Y/%m/%d)
+          DEST="gs://$_REPORT_BUCKET/$$DATE/$COMMIT_SHA"
+
+          gsutil -m cp /workspace/reports/*.json  $$DEST/
+          gsutil -m cp /workspace/reports/*.sarif $$DEST/ 2>/dev/null || true
+
+          echo "Reports uploaded to: $$DEST"
+          echo "$$DEST" > /workspace/report-url.txt
+    waitFor: ['trivy-backend', 'trivy-frontend']
+
+  # ── Push containers to registry ───────────────────────────────────────────
+  - name: 'gcr.io/cloud-builders/docker'
+    id:   'push-backend'
+    args: ['push', '--all-tags', 'gcr.io/$_PROJECT_ID/wanaware-backend']
+    waitFor: ['upload-reports']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id:   'push-frontend'
+    args: ['push', '--all-tags', 'gcr.io/$_PROJECT_ID/wanaware-frontend']
+    waitFor: ['upload-reports']
+
+  # ── Deploy to GKE ──────────────────────────────────────────────────────────
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id:   'deploy'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+          gcloud container clusters get-credentials $_GKE_CLUSTER \
+            --zone=$_GKE_ZONE \
+            --project=$_PROJECT_ID
+
+          kubectl set image deployment/wanaware-backend \
+            backend=gcr.io/$_PROJECT_ID/wanaware-backend:$COMMIT_SHA
+
+          kubectl set image deployment/wanaware-frontend \
+            frontend=gcr.io/$_PROJECT_ID/wanaware-frontend:$COMMIT_SHA
+
+          kubectl rollout status deployment/wanaware-backend --timeout=5m
+          kubectl rollout status deployment/wanaware-frontend --timeout=5m
+    waitFor: ['push-backend', 'push-frontend']
+
+  # ── Send notification with report link ────────────────────────────────────
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id:   'notify'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+          DATE=$(date +%Y/%m/%d)
+          REPORT_URL="https://storage.googleapis.com/$_REPORT_BUCKET/$$DATE/$COMMIT_SHA/"
+
+          gcloud pubsub topics publish $_NOTIFY_TOPIC \
+            --project=$_PROJECT_ID \
+            --message='{
+              "status":    "SUCCESS",
+              "commit":    "$COMMIT_SHA",
+              "branch":    "$BRANCH_NAME",
+              "buildId":   "$BUILD_ID",
+              "reportUrl": "'"$$REPORT_URL"'",
+              "recipient": "$_NOTIFY_EMAIL"
+            }'
+    waitFor: ['deploy']
+
+availableSecrets:
+  secretManager:
+    - versionName: projects/$PROJECT_ID/secrets/SNYK_TOKEN/versions/latest
+      env: 'SNYK_TOKEN'
+
+# Retain all reports in GCS even if the build fails mid-way
+artifacts:
+  objects:
+    location: 'gs://${_REPORT_BUCKET}/artifacts/$BUILD_ID/'
+    paths: ['/workspace/reports/**']
